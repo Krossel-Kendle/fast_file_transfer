@@ -1,0 +1,10 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<BorlandProject>
+  <Transactions>
+    <Transaction>2026.03.14 03:36:22.671,=C:\Users\admin\Documents\Embarcadero\Studio\Projects\Unit1.pas</Transaction>
+    <Transaction>2026.03.14 03:36:42.059,C:\Users\admin\Documents\Embarcadero\Studio\Projects\FastFileTransfer.dproj=C:\Users\admin\Documents\Embarcadero\Studio\Projects\Project1.dproj</Transaction>
+    <Transaction>2026.03.14 03:37:34.470,E:\GIT PROJECTS\fast_file_transfer\Unit1.pas=C:\Users\admin\Documents\Embarcadero\Studio\Projects\Unit1.pas</Transaction>
+    <Transaction>2026.03.14 03:37:34.470,E:\GIT PROJECTS\fast_file_transfer\Unit1.dfm=C:\Users\admin\Documents\Embarcadero\Studio\Projects\Unit1.dfm</Transaction>
+    <Transaction>2026.03.14 03:37:35.440,E:\GIT PROJECTS\fast_file_transfer\FastFileTransfer.dproj=C:\Users\admin\Documents\Embarcadero\Studio\Projects\FastFileTransfer.dproj</Transaction>
+  </Transactions>
+</BorlandProject>
