@@ -1,0 +1,38 @@
+# Delphi IDE local files
+*.dproj.local
+*.identcache
+*.dsk
+*.stat
+
+# Delphi build/intermediate artifacts
+*.dcu
+*.ddp
+*.drc
+*.map
+*.rsm
+*.tds
+*.obj
+*.o
+*.hpp
+*.ilc
+*.ild
+*.ilf
+*.ils
+*.tvsconfig
+
+# Temporary and backup files
+*.~*
+*.tmp
+*.bak
+
+# Runtime logs
+logs.txt
+
+# IDE history
+__history/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
