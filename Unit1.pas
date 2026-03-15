@@ -9,11 +9,15 @@ uses
   Vcl.Graphics, Vcl.Controls, Vcl.Forms, Vcl.Dialogs, Vcl.StdCtrls, Vcl.ComCtrls,
   Vcl.FileCtrl, IdBaseComponent, IdComponent, IdCustomTCPServer, IdTCPServer, IdContext,
   IdGlobal, IdTCPClient, IdIOHandler, IdIOHandlerSocket, IdException, IdSchedulerOfThreadPool,
-  Vcl.ExtCtrls;
+  Vcl.ExtCtrls, FFT.Common, FFT.Session, FFT.ReceiverPipeline, FFT.Control;
 
 type
-  TProgressMode = (pmFiles, pmBytes);
-  TParallelRunMode = (prNone, prMinimal, prSoft, prMedium, prMoreParallel, prHyperParallel);
+  TProgressMode = FFT.Common.TProgressMode;
+  TParallelRunMode = FFT.Common.TParallelRunMode;
+  TFileTransferItem = FFT.Common.TFileTransferItem;
+  TChunkTransferItem = FFT.Common.TChunkTransferItem;
+  TChunkFileState = FFT.Session.TChunkFileState;
+  TReceiveSession = FFT.Session.TReceiveSession;
 
 const
   RECEIVER_MAX_CONNECTIONS = 512;
@@ -22,80 +26,31 @@ const
   RECEIVER_CONNECTION_PRESSURE_PAUSE_MS = 10 * 1000;
   RECEIVER_HANDSHAKE_TIMEOUT_MS = 500;
   RECEIVER_CONTROL_TIMEOUT_MS = 1500;
-  RECEIVER_WORKER_POOL_SIZE = 16;
-  RECEIVER_WORKER_MAX_THREADS = 64;
+  RECEIVER_WORKER_POOL_SIZE = 64;
+  RECEIVER_WORKER_MAX_THREADS = 512;
   RECEIVER_PIN_ACTIVE_SENDER_IP = False;
   THROTTLE_UPSHIFT_DELAY_MS: UInt64 = 5 * 1000;
   RECEIVER_EMERGENCY_SCORE = 12;
   RECEIVER_EMERGENCY_PAUSE_MS = 10 * 1000;
   SENDER_PAUSE_COOLDOWN_MS: UInt64 = 5 * 1000;
   SENDER_CONNECT_TIMEOUT_MS = 15 * 1000;
-  SENDER_FILESYNC_ACK_TIMEOUT_MIN_MS = 10 * 1000;
-  SENDER_FILESYNC_ACK_TIMEOUT_MAX_MS = 60 * 1000;
-  FILESYNC_HASH_BYTES_PER_SEC_EST: Int64 = 20 * 1024 * 1024; // 20 MB/s
+  SENDER_CONTROL_CONNECT_TIMEOUT_MS = 1200;
+  SENDER_CONTROL_READ_TIMEOUT_MS = 1500;
+  SENDER_FILESYNC_CONNECT_TIMEOUT_MS = 3000;
+  SENDER_FILESYNC_ACK_TIMEOUT_MIN_MS = 1000;
+  SENDER_FILESYNC_ACK_TIMEOUT_MAX_MS = 4 * 1000;
+  FILESYNC_HASH_BYTES_PER_SEC_EST: Int64 = 128 * 1024 * 1024; // 128 MB/s
+  SENDER_CONTROL_POLL_INTERVAL_MS = 500;
+  SENDER_CONTROL_HEARTBEAT_MAX_SILENCE_MS: UInt64 = 3 * 1000;
+  SENDER_CONTROL_WAIT_TIMEOUT_MS = 4 * 1000;
   SENDER_BREAKPOINT_PROBE_INTERVAL_MS = 100;
   SENDER_BREAKPOINT_WAIT_MS = 2 * 1000;
   STREAM_SPEED_BITS_PER_SEC: Int64 = 10 * 1000 * 1000; // 10 Mbit/s per stream
   CHUNK_THRESHOLD_BYTES: Int64 = 50 * 1024 * 1024;     // 50 MB
   CHUNK_SIZE_BYTES: Int64 = 16 * 1024 * 1024;          // 16 MB
+  PROTOCOL_MAX_LINE_LENGTH = 64 * 1024 * 1024;         // 64 MB for large BEGIN JSON
 
 type
-  TFileTransferItem = record
-    FullPath: string;
-    RelativePath: string;
-    Size: Int64;
-  end;
-
-  TChunkTransferItem = record
-    Index: Integer;
-    Offset: Int64;
-    Size: Int64;
-  end;
-
-  TChunkFileState = class
-  private
-    FLock: TCriticalSection;
-    FReceivedChunks: TDictionary<Integer, Int64>;
-  public
-    RelativePath: string;
-    TargetPath: string;
-    PartsPath: string;
-    ExpectedHash: string;
-    ExpectedSize: Int64;
-    ChunkCount: Integer;
-    ChunkSize: Int64;
-    constructor Create;
-    destructor Destroy; override;
-    procedure MarkChunk(const ChunkIndex: Integer; const AChunkSize: Int64);
-    function HasChunk(const ChunkIndex: Integer): Boolean;
-    function IsComplete: Boolean;
-  end;
-
-  TReceiveSession = class
-  private
-    FLock: TCriticalSection;
-    FCompletedFiles: TDictionary<string, Int64>;
-    FChunkFiles: TObjectDictionary<string, TChunkFileState>;
-  public
-    SessionId: string;
-    RootFolderName: string;
-    BasePath: string;
-    ExpectedFiles: Integer;
-    TotalBytes: Int64;
-    ProgressMode: TProgressMode;
-    ReceivedFiles: Integer;
-    ReceivedBytes: Int64;
-    constructor Create;
-    destructor Destroy; override;
-    procedure AddCompletedFile(const RelativePath: string; const FileSize: Int64);
-    procedure Snapshot(out AReceivedFiles: Integer; out AExpectedFiles: Integer;
-      out AReceivedBytes: Int64; out ATotalBytes: Int64; out AMode: TProgressMode);
-    function BeginChunkFile(const RelativePath, TargetPath: string; const ExpectedSize: Int64;
-      const ExpectedHash: string; const ChunkCount: Integer; const ChunkSize: Int64): TChunkFileState;
-    function GetChunkFile(const RelativePath: string): TChunkFileState;
-    procedure RemoveChunkFile(const RelativePath: string);
-  end;
-
   TForm1 = class(TForm)
     pcModes: TPageControl;
     tsReceiver: TTabSheet;
@@ -188,6 +143,17 @@ type
     FReceiverPeerLock: TCriticalSection;
     FActiveSenderPeerIP: string;
     FReceiverRestartPending: Integer;
+    FReceiverPipelineRegistry: TReceiverPipelineRegistry;
+    FReceiverHeavyOpLock: TObject;
+    FReceiverHeavyOpGate: Integer;
+    FReceiverHeavyOpsActive: Integer;
+    FReceiverDropActiveFlag: Integer;
+    FReceiverFinalizeLock: TCriticalSection;
+    FReceiverFinalizeState: TDictionary<string, string>;
+    FReceiverFinalizeActive: Integer;
+    FSenderHeartbeat: TSenderControlHeartbeat;
+    FSenderControlThread: TThread;
+    FSenderControlStopFlag: Integer;
 
     procedure InitServer;
     procedure AttachSettingsHandlers;
@@ -256,7 +222,7 @@ type
       const Item: TFileTransferItem; const FileHash: string; out ErrorText: string): Boolean;
     function SendChunkBegin(const Host: string; const Port: Integer; const SessionId: string;
       const Item: TFileTransferItem; const FileHash: string; const ChunkCount: Integer;
-      const ChunkSize: Int64; out ErrorText: string): Boolean;
+      const ChunkSize: Int64; out ResumeFromChunk: Integer; out ErrorText: string): Boolean;
     function SendChunkPartWithRetry(const Host: string; const Port: Integer; const SessionId: string;
       const Item: TFileTransferItem; const Chunk: TChunkTransferItem; const MaxRetries: Integer;
       out ErrorText: string): Boolean;
@@ -264,6 +230,9 @@ type
       const Item: TFileTransferItem; const Chunk: TChunkTransferItem; out ErrorText: string): Boolean;
     function SendChunkFinalize(const Host: string; const Port: Integer; const SessionId: string;
       const Item: TFileTransferItem; out ErrorText: string): Boolean;
+    function SendChunkFinalizeOnce(const Host: string; const Port: Integer; const SessionId: string;
+      const Item: TFileTransferItem; out ErrorText: string): Boolean;
+    function IsTransientChunkFinalizeError(const ErrorText: string): Boolean;
     function QueryFileSync(const Host: string; const Port: Integer; const SessionId: string;
       const Item: TFileTransferItem; const FileHash: string; out ShouldSkip: Boolean;
       out ErrorText: string): Boolean;
@@ -271,18 +240,25 @@ type
       const Item: TFileTransferItem; const FileHash: string; out ErrorText: string): Boolean;
     function SendProbe(const Host: string; const Port: Integer; out ErrorText: string): Boolean;
     function SendBreakpoint(const Host: string; const Port: Integer; const SessionId: string;
-      out ErrorText: string): Boolean;
+      out ShouldResendActive: Boolean; out ErrorText: string): Boolean;
     function PerformReceiverBreakpoint(const Host: string; const Port: Integer;
-      const SessionId: string; out ErrorText: string): Boolean;
+      const SessionId: string; out ShouldResendActive: Boolean; out ErrorText: string): Boolean;
     function NeedBreakpointFromWaveErrors(const FailedIndexes: TList<Integer>;
       const FailedErrorMap: TDictionary<Integer, string>): Boolean;
     function ParseAckLine(const AckLine: string; out Ok: Boolean; out MessageText: string): Boolean;
     function ParseAckLineEx(const AckLine: string; out Ok: Boolean; out MessageText: string;
       out ActionText: string): Boolean;
+    procedure AppendPipelineStatusToAck(const Ack: TJSONObject);
+    procedure StartSenderControlMonitor(const Host: string; const Port: Integer);
+    procedure StopSenderControlMonitor;
+    procedure UpdateSenderControlFromProbe(const Ok: Boolean; const ErrorText: string);
+    function WaitForReceiverControlHealthy(const Host: string; const Port: Integer;
+      const MaxWaitMs: Integer; out ErrorText: string): Boolean;
     function GetReceiverFileReadTimeoutMs(const FileSize: Int64): Integer;
     function GetFileSyncAckTimeoutMs(const FileSize: Int64): Integer;
     function IsFileSyncFallbackError(const ErrorText: string): Boolean;
     function IsHashVerifyDisabled: Boolean;
+    function ShouldDeferFileSyncHashCheck(const FileSize: Int64; out ReasonText: string): Boolean;
     function GetRetryDelayMs(const Attempt: Integer; const LastError: string): Integer;
 
     procedure UpdateSenderProgressUI;
@@ -294,6 +270,8 @@ type
     procedure SetReceivingFile(const RelativePath: string);
     procedure QueueStatusRefresh;
     procedure QueueReceiverProgressUpdate;
+    procedure DoQueuedStatusRefresh;
+    procedure DoQueuedReceiverProgressUpdate;
     procedure RefreshCombinedStatus;
     procedure SetSenderButtonsState(const IsTransferring: Boolean);
     procedure ResetSenderProgress;
@@ -302,6 +280,13 @@ type
     procedure LogError(const Msg: string);
     procedure DebugLog(const Msg: string);
     procedure QueueReceiverServerRestart;
+    procedure ExecuteQueuedReceiverRestart;
+    function MakeFinalizeKey(const SessionId, RelativePath: string): string;
+    procedure SetFinalizeState(const Key, Value: string);
+    function TryGetFinalizeState(const Key: string; out Value: string): Boolean;
+    procedure ClearFinalizeState(const Key: string);
+    procedure ClearFinalizeStateForSession(const SessionId: string);
+    procedure WaitForReceiverThreadsIdle(const TimeoutMs: Integer);
     function GetPeerIP(const IO: TIdIOHandler): string;
     function IsReceiverPeerAllowed(const PeerIP: string): Boolean;
     procedure SetActiveSenderPeerIP(const PeerIP: string);
@@ -317,6 +302,7 @@ type
     procedure UpsertSession(const SessionId: string; const RootFolderName: string;
       const BasePath: string; const ExpectedFiles: Integer; const TotalBytes: Int64;
       const ProgressMode: TProgressMode);
+    procedure RemoveSession(const SessionId: string);
     function BuildFailureMessage(const Errors: TStringList; const SuccessCount, FailedCount,
       TotalCount: Integer; const Cancelled: Boolean): string;
     function GetFailedTransfersFilePath: string;
@@ -334,253 +320,6 @@ implementation
 
 {$R *.dfm}
 
-function JsonGetString(const Obj: TJSONObject; const Name: string;
-  const DefaultValue: string = ''): string;
-var
-  Value: TJSONValue;
-begin
-  Result := DefaultValue;
-  if not Assigned(Obj) then
-    Exit;
-  Value := Obj.Values[Name];
-  if Assigned(Value) then
-    Result := Value.Value;
-end;
-
-function JsonGetInt64(const Obj: TJSONObject; const Name: string;
-  const DefaultValue: Int64 = 0): Int64;
-begin
-  Result := StrToInt64Def(JsonGetString(Obj, Name, IntToStr(DefaultValue)), DefaultValue);
-end;
-
-function JsonGetInt(const Obj: TJSONObject; const Name: string;
-  const DefaultValue: Integer = 0): Integer;
-begin
-  Result := StrToIntDef(JsonGetString(Obj, Name, IntToStr(DefaultValue)), DefaultValue);
-end;
-
-function JsonGetBool(const Obj: TJSONObject; const Name: string;
-  const DefaultValue: Boolean = False): Boolean;
-begin
-  Result := SameText(JsonGetString(Obj, Name, BoolToStr(DefaultValue, True)), 'true');
-end;
-
-function CalcPercentInt64(const Value, Total: Int64): Integer;
-begin
-  if Total <= 0 then
-    Exit(0);
-  Result := Round((Value * 100.0) / Total);
-  if Result < 0 then
-    Result := 0;
-  if Result > 100 then
-    Result := 100;
-end;
-
-function CalcPercentInt(const Value, Total: Integer): Integer;
-begin
-  if Total <= 0 then
-    Exit(0);
-  Result := Round((Value * 100.0) / Total);
-  if Result < 0 then
-    Result := 0;
-  if Result > 100 then
-    Result := 100;
-end;
-
-constructor TChunkFileState.Create;
-begin
-  inherited Create;
-  FLock := TCriticalSection.Create;
-  FReceivedChunks := TDictionary<Integer, Int64>.Create;
-  ChunkCount := 0;
-  ChunkSize := 0;
-  ExpectedSize := 0;
-end;
-
-destructor TChunkFileState.Destroy;
-begin
-  FReceivedChunks.Free;
-  FLock.Free;
-  inherited;
-end;
-
-procedure TChunkFileState.MarkChunk(const ChunkIndex: Integer; const AChunkSize: Int64);
-begin
-  FLock.Acquire;
-  try
-    if FReceivedChunks.ContainsKey(ChunkIndex) then
-      FReceivedChunks[ChunkIndex] := AChunkSize
-    else
-      FReceivedChunks.Add(ChunkIndex, AChunkSize);
-  finally
-    FLock.Release;
-  end;
-end;
-
-function TChunkFileState.HasChunk(const ChunkIndex: Integer): Boolean;
-begin
-  FLock.Acquire;
-  try
-    Result := FReceivedChunks.ContainsKey(ChunkIndex);
-  finally
-    FLock.Release;
-  end;
-end;
-
-function TChunkFileState.IsComplete: Boolean;
-begin
-  FLock.Acquire;
-  try
-    Result := (ChunkCount > 0) and (FReceivedChunks.Count >= ChunkCount);
-  finally
-    FLock.Release;
-  end;
-end;
-
-constructor TReceiveSession.Create;
-begin
-  inherited Create;
-  FLock := TCriticalSection.Create;
-  FCompletedFiles := TDictionary<string, Int64>.Create;
-  FChunkFiles := TObjectDictionary<string, TChunkFileState>.Create([doOwnsValues]);
-  ExpectedFiles := 0;
-  TotalBytes := 0;
-  ReceivedFiles := 0;
-  ReceivedBytes := 0;
-  ProgressMode := pmFiles;
-end;
-
-destructor TReceiveSession.Destroy;
-var
-  ChunkState: TChunkFileState;
-begin
-  for ChunkState in FChunkFiles.Values do
-  begin
-    if (ChunkState.PartsPath <> '') and TDirectory.Exists(ChunkState.PartsPath) then
-    begin
-      try
-        TDirectory.Delete(ChunkState.PartsPath, True);
-      except
-        // ignored
-      end;
-    end;
-  end;
-  FChunkFiles.Free;
-  FCompletedFiles.Free;
-  FLock.Free;
-  inherited;
-end;
-
-procedure TReceiveSession.AddCompletedFile(const RelativePath: string; const FileSize: Int64);
-begin
-  FLock.Acquire;
-  try
-    if not FCompletedFiles.ContainsKey(RelativePath) then
-    begin
-      FCompletedFiles.Add(RelativePath, FileSize);
-      Inc(ReceivedFiles);
-      Inc(ReceivedBytes, FileSize);
-    end;
-  finally
-    FLock.Release;
-  end;
-end;
-
-procedure TReceiveSession.Snapshot(out AReceivedFiles, AExpectedFiles: Integer;
-  out AReceivedBytes, ATotalBytes: Int64; out AMode: TProgressMode);
-begin
-  FLock.Acquire;
-  try
-    AReceivedFiles := ReceivedFiles;
-    AExpectedFiles := ExpectedFiles;
-    AReceivedBytes := ReceivedBytes;
-    ATotalBytes := TotalBytes;
-    AMode := ProgressMode;
-  finally
-    FLock.Release;
-  end;
-end;
-
-function TReceiveSession.BeginChunkFile(const RelativePath, TargetPath: string;
-  const ExpectedSize: Int64; const ExpectedHash: string; const ChunkCount: Integer;
-  const ChunkSize: Int64): TChunkFileState;
-var
-  Existing: TChunkFileState;
-  OldPartsPath: string;
-begin
-  OldPartsPath := '';
-
-  FLock.Acquire;
-  try
-    if FChunkFiles.TryGetValue(RelativePath, Existing) then
-    begin
-      OldPartsPath := Existing.PartsPath;
-      FChunkFiles.Remove(RelativePath);
-    end;
-
-    Result := TChunkFileState.Create;
-    Result.RelativePath := RelativePath;
-    Result.TargetPath := TargetPath;
-    Result.PartsPath := TargetPath + '.parts';
-    Result.ExpectedSize := ExpectedSize;
-    Result.ExpectedHash := LowerCase(ExpectedHash);
-    Result.ChunkCount := ChunkCount;
-    Result.ChunkSize := ChunkSize;
-    FChunkFiles.Add(RelativePath, Result);
-  finally
-    FLock.Release;
-  end;
-
-  if (OldPartsPath <> '') and TDirectory.Exists(OldPartsPath) then
-  begin
-    try
-      TDirectory.Delete(OldPartsPath, True);
-    except
-      // ignored
-    end;
-  end;
-end;
-
-function TReceiveSession.GetChunkFile(const RelativePath: string): TChunkFileState;
-begin
-  Result := nil;
-  FLock.Acquire;
-  try
-    if not FChunkFiles.TryGetValue(RelativePath, Result) then
-      Result := nil;
-  finally
-    FLock.Release;
-  end;
-end;
-
-procedure TReceiveSession.RemoveChunkFile(const RelativePath: string);
-var
-  State: TChunkFileState;
-  PartsPath: string;
-begin
-  PartsPath := '';
-
-  FLock.Acquire;
-  try
-    if FChunkFiles.TryGetValue(RelativePath, State) then
-    begin
-      PartsPath := State.PartsPath;
-      FChunkFiles.Remove(RelativePath);
-    end;
-  finally
-    FLock.Release;
-  end;
-
-  if (PartsPath <> '') and TDirectory.Exists(PartsPath) then
-  begin
-    try
-      TDirectory.Delete(PartsPath, True);
-    except
-      // ignored
-    end;
-  end;
-end;
-
 procedure TForm1.FormCreate(Sender: TObject);
 var
   BasePath: string;
@@ -593,6 +332,15 @@ begin
   FSenderWorkerSlotsLock := TCriticalSection.Create;
   FReceiverThrottleLock := TCriticalSection.Create;
   FReceiverPeerLock := TCriticalSection.Create;
+  FReceiverPipelineRegistry := TReceiverPipelineRegistry.Create;
+  FReceiverHeavyOpLock := TObject.Create;
+  FReceiverHeavyOpGate := 0;
+  FReceiverHeavyOpsActive := 0;
+  FReceiverDropActiveFlag := 0;
+  FReceiverFinalizeLock := TCriticalSection.Create;
+  FReceiverFinalizeState := TDictionary<string, string>.Create;
+  FReceiverFinalizeActive := 0;
+  FSenderHeartbeat := TSenderControlHeartbeat.Create;
   FSenderCancelFlag := 0;
   FSenderWorking := False;
   FReceiverRunning := False;
@@ -621,6 +369,8 @@ begin
   FActiveSenderPeerIP := '';
   FReceiverRestartPending := 0;
   FSenderThread := nil;
+  FSenderControlThread := nil;
+  FSenderControlStopFlag := 0;
 
   BasePath := TPath.GetDirectoryName(ParamStr(0));
   FSettingsFilePath := TPath.Combine(BasePath, 'settings.ini');
@@ -651,6 +401,7 @@ procedure TForm1.FormDestroy(Sender: TObject);
 begin
   SaveSettings;
   TInterlocked.Exchange(FSenderCancelFlag, 1);
+  StopSenderControlMonitor;
   StopServer;
 
   if Assigned(FSenderThread) then
@@ -659,6 +410,7 @@ begin
     FreeAndNil(FSenderThread);
   end;
 
+  WaitForReceiverThreadsIdle(7000);
   FreeAndNil(FServer);
   FreeAndNil(FReceiveSessions);
   FreeAndNil(FSessionsLock);
@@ -668,6 +420,11 @@ begin
   FreeAndNil(FSenderWorkerSlotsLock);
   FreeAndNil(FReceiverThrottleLock);
   FreeAndNil(FReceiverPeerLock);
+  FreeAndNil(FReceiverPipelineRegistry);
+  FreeAndNil(FReceiverHeavyOpLock);
+  FreeAndNil(FReceiverFinalizeState);
+  FreeAndNil(FReceiverFinalizeLock);
+  FreeAndNil(FSenderHeartbeat);
 end;
 
 procedure TForm1.AttachSettingsHandlers;
@@ -1008,6 +765,10 @@ var
   WasPauseActive: Boolean;
   IsPauseActive: Boolean;
   PauseLeftSec: Integer;
+  ActiveDataOps: Integer;
+  HeavyDiskOps: Integer;
+  NetPhase: string;
+  DiskPhase: string;
 begin
   AckObj := TJSONObject(TJSONObject.ParseJSONValue(AckLine));
   try
@@ -1026,6 +787,10 @@ begin
       Exit;
     RequestedLimit := NewLimit;
     PauseMs := JsonGetInt(AckObj, 'pauseMs', 0);
+    ActiveDataOps := JsonGetInt(AckObj, 'activeDataOps', -1);
+    HeavyDiskOps := JsonGetInt(AckObj, 'heavyDiskOps', -1);
+    NetPhase := UpperCase(JsonGetString(AckObj, 'pipelineNetworkPhase', ''));
+    DiskPhase := UpperCase(JsonGetString(AckObj, 'pipelineDiskPhase', ''));
     if PauseMs < 0 then
       PauseMs := 0;
 
@@ -1127,6 +892,11 @@ begin
           PauseLeftSec := 1;
         StatusText := StatusText + Format(' Emergency pause active (%d sec left).', [PauseLeftSec]);
       end;
+      if (ActiveDataOps >= 0) and ((NetPhase <> '') or (DiskPhase <> '')) then
+        StatusText := StatusText + Format(' Receiver pipeline: net=%s disk=%s active=%d.',
+          [NetPhase, DiskPhase, ActiveDataOps]);
+      if HeavyDiskOps >= 0 then
+        StatusText := StatusText + Format(' Heavy disk ops=%d.', [HeavyDiskOps]);
       TThread.Queue(nil,
         procedure
         begin
@@ -1442,9 +1212,13 @@ begin
     end;
   end;
 
-  // User explicitly disabled all sender pauses on throttling.
+  // User disabled normal throttle pauses, but hard emergency pause remains.
   if DisablePauseMode then
+  begin
+    if ActiveExec > RECEIVER_PAUSE_CONNECTION_THRESHOLD then
+      PauseMs := RECEIVER_CONNECTION_PRESSURE_PAUSE_MS;
     Exit;
+  end;
 
   // Emergency pause is only allowed after receiver goes beyond the hard thread threshold.
   if ActiveExec <= RECEIVER_PAUSE_CONNECTION_THRESHOLD then
@@ -1501,6 +1275,7 @@ begin
     raise Exception.Create('Unable to create receiver folder.');
 
   FReceiverSavePath := SavePath;
+  TInterlocked.Exchange(FReceiverDropActiveFlag, 0);
   FServer.DefaultPort := Port;
   FServer.Active := True;
   FReceiverThrottleLock.Acquire;
@@ -1526,8 +1301,6 @@ begin
     TInterlocked.Exchange(FReceiverDisableHashVerifyFlag, 0);
   SetActiveSenderPeerIP('');
   TInterlocked.Exchange(FReceiverRestartPending, 0);
-  TInterlocked.Exchange(FReceiverExecuteActive, 0);
-  TInterlocked.Exchange(FReceiverExecutePeak, 0);
   FReceiverRunning := True;
   btnToggleReceive.Caption := 'Stop Receive';
   RefreshCombinedStatus;
@@ -1535,11 +1308,44 @@ begin
 end;
 
 procedure TForm1.StopServer;
+var
+  ContextList: TList;
+  I: Integer;
+  Ctx: TIdContext;
+  ContextSnapshot: TList<TIdContext>;
 begin
   DebugLog('StopServer requested.');
   TInterlocked.Exchange(FReceiverRestartPending, 0);
+  TInterlocked.Exchange(FReceiverDropActiveFlag, 1);
   if Assigned(FServer) and FServer.Active then
+  begin
+    ContextSnapshot := TList<TIdContext>.Create;
+    try
+      ContextList := FServer.Contexts.LockList;
+      try
+        for I := 0 to ContextList.Count - 1 do
+        begin
+          if TObject(ContextList[I]) is TIdContext then
+            ContextSnapshot.Add(TIdContext(ContextList[I]));
+        end;
+      finally
+        FServer.Contexts.UnlockList;
+      end;
+
+      for Ctx in ContextSnapshot do
+      begin
+        try
+          if Assigned(Ctx.Connection) and Ctx.Connection.Connected then
+            Ctx.Connection.Disconnect;
+        except
+          // ignore
+        end;
+      end;
+    finally
+      ContextSnapshot.Free;
+    end;
     FServer.Active := False;
+  end;
   FReceiverRunning := False;
   SetActiveSenderPeerIP('');
   btnToggleReceive.Caption := 'Start Receive';
@@ -1617,6 +1423,9 @@ begin
     FSenderThread.WaitFor;
     FreeAndNil(FSenderThread);
   end;
+  StopSenderControlMonitor;
+  if Assigned(FSenderHeartbeat) then
+    FSenderHeartbeat.Reset;
 
   FSenderWorking := True;
   FSenderFinalMessage := '';
@@ -1726,6 +1535,7 @@ begin
     IO := AContext.Connection.IOHandler;
     if not Assigned(IO) then
       Exit;
+    IO.MaxLineLength := PROTOCOL_MAX_LINE_LENGTH;
 
     PeerIP := GetPeerIP(IO);
     if PeerIP <> '' then
@@ -1800,6 +1610,12 @@ begin
         Command := UpperCase(JsonGetString(HeaderJSON, 'cmd', ''));
         SessionId := JsonGetString(HeaderJSON, 'session', '');
         DebugLog(Format('Dispatch command=%s session=%s peer=%s', [Command, SessionId, PeerText]));
+        if (TInterlocked.CompareExchange(FReceiverDropActiveFlag, 0, 0) = 1) and
+          (Command <> 'PROBE') and (Command <> 'BREAKPOINT') then
+        begin
+          SendAck(IO, False, 'Receiver restart in progress. Resend transfer command.');
+          Exit;
+        end;
         if Command = 'BEGIN' then
         begin
           HandleBeginCommand(HeaderJSON, IO);
@@ -1895,10 +1711,53 @@ begin
     Ack.AddPair('throttleReason', ThrottleReason);
     if PauseMs > 0 then
       Ack.AddPair('pauseMs', TJSONNumber.Create(PauseMs));
+    AppendPipelineStatusToAck(Ack);
     IO.WriteLn(Ack.ToJSON);
   finally
     Ack.Free;
   end;
+end;
+
+procedure TForm1.AppendPipelineStatusToAck(const Ack: TJSONObject);
+var
+  Snap: TPipelineStatusSnapshot;
+  NowTick: UInt64;
+  NetAgoMs: Int64;
+  DiskAgoMs: Int64;
+begin
+  if not Assigned(Ack) then
+    Exit;
+
+  Snap.ActiveCount := 0;
+  Snap.TotalReadBytes := 0;
+  Snap.TotalWrittenBytes := 0;
+  Snap.DominantNetworkPhase := rppIdle;
+  Snap.DominantDiskPhase := rppIdle;
+  Snap.LastNetworkTick := 0;
+  Snap.LastDiskTick := 0;
+  if Assigned(FReceiverPipelineRegistry) then
+    FReceiverPipelineRegistry.Snapshot(Snap);
+
+  NowTick := GetTickCount64;
+  if (Snap.LastNetworkTick = 0) or (NowTick < Snap.LastNetworkTick) then
+    NetAgoMs := -1
+  else
+    NetAgoMs := Int64(NowTick - Snap.LastNetworkTick);
+  if (Snap.LastDiskTick = 0) or (NowTick < Snap.LastDiskTick) then
+    DiskAgoMs := -1
+  else
+    DiskAgoMs := Int64(NowTick - Snap.LastDiskTick);
+
+  Ack.AddPair('controlAlive', TJSONBool.Create(True));
+  Ack.AddPair('activeDataOps', TJSONNumber.Create(Snap.ActiveCount));
+  Ack.AddPair('heavyDiskOps', TJSONNumber.Create(TInterlocked.CompareExchange(
+    FReceiverHeavyOpsActive, 0, 0)));
+  Ack.AddPair('pipelineReadBytes', TJSONNumber.Create(Snap.TotalReadBytes));
+  Ack.AddPair('pipelineWrittenBytes', TJSONNumber.Create(Snap.TotalWrittenBytes));
+  Ack.AddPair('pipelineNetworkPhase', PipelinePhaseToText(Snap.DominantNetworkPhase));
+  Ack.AddPair('pipelineDiskPhase', PipelinePhaseToText(Snap.DominantDiskPhase));
+  Ack.AddPair('pipelineNetAgoMs', TJSONNumber.Create(NetAgoMs));
+  Ack.AddPair('pipelineDiskAgoMs', TJSONNumber.Create(DiskAgoMs));
 end;
 
 procedure TForm1.HandleBeginCommand(const Header: TJSONObject; const IO: TIdIOHandler);
@@ -1954,6 +1813,7 @@ begin
   end;
 
   UpsertSession(SessionId, RootName, BasePath, FileCount, TotalBytes, ProgressMode);
+  ClearFinalizeStateForSession(SessionId);
   FActiveReceiveSessionId := SessionId;
 
   TThread.Queue(nil, ReceiverSessionStartedUI);
@@ -1975,6 +1835,8 @@ var
   ExistingHash: string;
   HashStartMs: UInt64;
   HashDurationMs: Int64;
+  DeferReason: string;
+  HeavySlotTaken: Boolean;
 begin
   SessionId := JsonGetString(Header, 'session', '');
   RelativePath := ProtocolToPath(JsonGetString(Header, 'rel', ''));
@@ -2014,17 +1876,35 @@ begin
 
   if IsHashVerifyDisabled then
   begin
-    Session.AddCompletedFile(RelativePath, ExistingSize);
-    QueueReceiverProgressUpdate;
-    SendAck(IO, True, 'File size matches (hash verify disabled).', 'SKIP');
-    DebugLog('FILESYNC action=SKIP (size match, hash verify disabled)');
+    SendAck(IO, True, 'Hash verify disabled; preferring SEND for liveness.', 'SEND');
+    DebugLog('FILESYNC action=SEND (hash verify disabled)');
     Exit;
   end;
 
-  HashStartMs := GetTickCount64;
-  ExistingHash := LowerCase(THashSHA2.GetHashStringFromFile(TargetPath));
-  HashDurationMs := Int64(GetTickCount64 - HashStartMs);
-  UpdateReceiverPerformanceSample(True, ExistingSize, HashDurationMs);
+  if ShouldDeferFileSyncHashCheck(ExistingSize, DeferReason) then
+  begin
+    SendAck(IO, True, 'Hash check deferred (' + DeferReason + ').', 'SEND');
+    DebugLog('FILESYNC action=SEND (deferred hash: ' + DeferReason + ')');
+    Exit;
+  end;
+
+  HeavySlotTaken := TInterlocked.CompareExchange(FReceiverHeavyOpGate, 1, 0) = 0;
+  if not HeavySlotTaken then
+  begin
+    SendAck(IO, True, 'Hash check deferred (receiver heavy slot busy).', 'SEND');
+    DebugLog('FILESYNC action=SEND (heavy slot busy)');
+    Exit;
+  end;
+  TInterlocked.Increment(FReceiverHeavyOpsActive);
+  try
+    HashStartMs := GetTickCount64;
+    ExistingHash := LowerCase(THashSHA2.GetHashStringFromFile(TargetPath));
+    HashDurationMs := Int64(GetTickCount64 - HashStartMs);
+    UpdateReceiverPerformanceSample(True, ExistingSize, HashDurationMs);
+  finally
+    TInterlocked.Decrement(FReceiverHeavyOpsActive);
+    TInterlocked.Exchange(FReceiverHeavyOpGate, 0);
+  end;
   if SameText(ExistingHash, ExpectedHash) then
   begin
     Session.AddCompletedFile(RelativePath, ExistingSize);
@@ -2059,7 +1939,7 @@ begin
     Exit;
   end;
 
-  SendAck(IO, True, 'BREAKPOINT accepted', 'RESTART');
+  SendAck(IO, True, 'BREAKPOINT accepted. Active transfers must be resent.', 'RESTART_RESEND');
   QueueReceiverServerRestart;
 end;
 
@@ -2074,6 +1954,7 @@ var
   Session: TReceiveSession;
   TargetPath: string;
   ChunkState: TChunkFileState;
+  ResumeFromChunk: Integer;
 begin
   SessionId := JsonGetString(Header, 'session', '');
   RelativePath := ProtocolToPath(JsonGetString(Header, 'rel', ''));
@@ -2114,7 +1995,13 @@ begin
     raise Exception.Create('Unable to initialize chunk state.');
 
   System.SysUtils.ForceDirectories(ChunkState.PartsPath);
-  SendAck(IO, True, 'CHUNK_BEGIN accepted');
+  ResumeFromChunk := ChunkState.FirstMissingChunk;
+  if ResumeFromChunk < 0 then
+    ResumeFromChunk := 0
+  else if ResumeFromChunk > ChunkCount then
+    ResumeFromChunk := ChunkCount;
+
+  SendAck(IO, True, 'CHUNK_BEGIN accepted', 'RESUME:' + IntToStr(ResumeFromChunk));
   DebugLog(Format('CHUNK_BEGIN accepted. rel=%s parts=%s',
     [RelativePath, ChunkState.PartsPath]));
 end;
@@ -2130,13 +2017,14 @@ var
   ChunkState: TChunkFileState;
   PartPath: string;
   TempPath: string;
-  PartStream: TFileStream;
   ActualHash: string;
   ErrorText: string;
-  ReadStartMs: UInt64;
   ReadDurationMs: Int64;
+  DiskDurationMs: Int64;
   HashStartMs: UInt64;
   HashDurationMs: Int64;
+  PipelineSignals: TReceiverPipelineSignals;
+  PipelineSignalId: Integer;
 begin
   SessionId := JsonGetString(Header, 'session', '');
   RelativePath := ProtocolToPath(JsonGetString(Header, 'rel', ''));
@@ -2176,59 +2064,66 @@ begin
   SetReceivingFile(RelativePath);
   PartPath := TPath.Combine(ChunkState.PartsPath, Format('part_%8.8d.bin', [ChunkIndex]));
   TempPath := PartPath + '.tmp_' + IntToHex(GetCurrentThreadId, 8);
+  PipelineSignals := TReceiverPipelineSignals.Create;
+  PipelineSignalId := 0;
+  if Assigned(FReceiverPipelineRegistry) then
+    PipelineSignalId := FReceiverPipelineRegistry.RegisterSignals(PipelineSignals);
 
   try
-    IO.ReadTimeout := GetReceiverFileReadTimeoutMs(ChunkSize);
-    ReadStartMs := GetTickCount64;
-    PartStream := TFileStream.Create(TempPath, fmCreate);
     try
-      IO.ReadStream(PartStream, ChunkSize, False);
-    finally
-      PartStream.Free;
-    end;
-    ReadDurationMs := Int64(GetTickCount64 - ReadStartMs);
-    UpdateReceiverPerformanceSample(False, ChunkSize, ReadDurationMs);
+      if not TReceiverFilePipeline.ReceiveToFile(IO, ChunkSize, TempPath,
+        GetReceiverFileReadTimeoutMs(ChunkSize), @FReceiverDropActiveFlag, PipelineSignals,
+        ReadDurationMs, DiskDurationMs, ErrorText) then
+        raise Exception.Create(ErrorText);
 
-    if not IsHashVerifyDisabled then
-    begin
-      HashStartMs := GetTickCount64;
-      ActualHash := LowerCase(THashSHA2.GetHashStringFromFile(TempPath));
-      HashDurationMs := Int64(GetTickCount64 - HashStartMs);
-      UpdateReceiverPerformanceSample(True, ChunkSize, HashDurationMs);
-      if not SameText(ActualHash, ExpectedChunkHash) then
+      UpdateReceiverPerformanceSample(False, ChunkSize, ReadDurationMs);
+      UpdateReceiverPerformanceSample(True, ChunkSize, DiskDurationMs);
+
+      if not IsHashVerifyDisabled then
+      begin
+        HashStartMs := GetTickCount64;
+        ActualHash := LowerCase(THashSHA2.GetHashStringFromFile(TempPath));
+        HashDurationMs := Int64(GetTickCount64 - HashStartMs);
+        UpdateReceiverPerformanceSample(True, ChunkSize, HashDurationMs);
+        if not SameText(ActualHash, ExpectedChunkHash) then
+        begin
+          if TFile.Exists(TempPath) then
+            TFile.Delete(TempPath);
+          ErrorText := Format('Chunk hash mismatch for %s chunk %d', [RelativePath, ChunkIndex]);
+          LogError(ErrorText);
+          DebugLog('CHUNK_PART rejected: ' + ErrorText);
+          SendAck(IO, False, ErrorText);
+          Exit;
+        end;
+      end;
+
+      if TFile.Exists(PartPath) then
+        TFile.Delete(PartPath);
+      TFile.Move(TempPath, PartPath);
+      ChunkState.MarkChunk(ChunkIndex, ChunkSize);
+
+      SendAck(IO, True, 'CHUNK_PART accepted');
+      DebugLog(Format('CHUNK_PART accepted. rel=%s idx=%d',
+        [RelativePath, ChunkIndex]));
+    except
+      on E: Exception do
       begin
         if TFile.Exists(TempPath) then
           TFile.Delete(TempPath);
-        ErrorText := Format('Chunk hash mismatch for %s chunk %d', [RelativePath, ChunkIndex]);
+        ErrorText := Format('Receive chunk error %s[%d]: %s',
+          [RelativePath, ChunkIndex, E.Message]);
         LogError(ErrorText);
-        DebugLog('CHUNK_PART rejected: ' + ErrorText);
+        DebugLog('CHUNK_PART exception: ' + ErrorText);
         SendAck(IO, False, ErrorText);
-        Exit;
       end;
     end;
-
-    if TFile.Exists(PartPath) then
-      TFile.Delete(PartPath);
-    TFile.Move(TempPath, PartPath);
-    ChunkState.MarkChunk(ChunkIndex, ChunkSize);
-
-    SendAck(IO, True, 'CHUNK_PART accepted');
-    DebugLog(Format('CHUNK_PART accepted. rel=%s idx=%d',
-      [RelativePath, ChunkIndex]));
-  except
-    on E: Exception do
-    begin
-      if TFile.Exists(TempPath) then
-        TFile.Delete(TempPath);
-      ErrorText := Format('Receive chunk error %s[%d]: %s',
-        [RelativePath, ChunkIndex, E.Message]);
-      LogError(ErrorText);
-      DebugLog('CHUNK_PART exception: ' + ErrorText);
-      SendAck(IO, False, ErrorText);
-    end;
+  finally
+    if Assigned(FReceiverPipelineRegistry) and (PipelineSignalId > 0) then
+      FReceiverPipelineRegistry.UnregisterSignals(PipelineSignalId)
+    else
+      PipelineSignals.Free;
+    SetReceivingFile('');
   end;
-
-  SetReceivingFile('');
 end;
 
 procedure TForm1.HandleChunkFinalizeCommand(const Header: TJSONObject; const IO: TIdIOHandler);
@@ -2237,20 +2132,14 @@ var
   RelativePath: string;
   Session: TReceiveSession;
   ChunkState: TChunkFileState;
-  ChunkIndex: Integer;
-  PartPath: string;
-  TempTargetPath: string;
-  ExpectedSize: Int64;
-  ExpectedHash: string;
   TargetPath: string;
-  DestStream: TFileStream;
-  PartStream: TFileStream;
-  ActualHash: string;
-  ErrorText: string;
-  AssembleStartMs: UInt64;
-  AssembleDurationMs: Int64;
-  HashStartMs: UInt64;
-  HashDurationMs: Int64;
+  FinalizeKey: string;
+  FinalizeState: string;
+  ExistingSize: Int64;
+  FinalizeChunkCount: Integer;
+  FinalizePartsPath: string;
+  FinalizeExpectedSize: Int64;
+  FinalizeExpectedHash: string;
 begin
   SessionId := JsonGetString(Header, 'session', '');
   RelativePath := ProtocolToPath(JsonGetString(Header, 'rel', ''));
@@ -2268,9 +2157,39 @@ begin
   if not Assigned(Session) then
     raise Exception.Create('Unknown session: ' + SessionId);
 
+  FinalizeKey := MakeFinalizeKey(SessionId, RelativePath);
+  if TryGetFinalizeState(FinalizeKey, FinalizeState) then
+  begin
+    if SameText(FinalizeState, 'IN_PROGRESS') then
+    begin
+      if TInterlocked.CompareExchange(FReceiverFinalizeActive, 0, 0) > 0 then
+      begin
+        SendAck(IO, False, 'CHUNK_FINALIZE in progress. Retry later.');
+        Exit;
+      end
+      else
+        ClearFinalizeState(FinalizeKey);
+    end;
+    if Pos('FAILED:', UpperCase(FinalizeState)) = 1 then
+      ClearFinalizeState(FinalizeKey);
+  end;
+
+  TargetPath := TPath.Combine(Session.BasePath, RelativePath);
   ChunkState := Session.GetChunkFile(RelativePath);
   if not Assigned(ChunkState) then
+  begin
+    if TFile.Exists(TargetPath) then
+    begin
+      ExistingSize := TFile.GetSize(TargetPath);
+      Session.AddCompletedFile(RelativePath, ExistingSize);
+      QueueReceiverProgressUpdate;
+      ClearFinalizeState(FinalizeKey);
+      SendAck(IO, True, 'CHUNK_FINALIZE already completed.');
+      DebugLog('CHUNK_FINALIZE idempotent success (existing file).');
+      Exit;
+    end;
     raise Exception.Create('Chunk state is missing in CHUNK_FINALIZE.');
+  end;
 
   if not ChunkState.IsComplete then
   begin
@@ -2278,74 +2197,125 @@ begin
     DebugLog('CHUNK_FINALIZE rejected: not all chunks uploaded');
     Exit;
   end;
+  FinalizeChunkCount := ChunkState.ChunkCount;
+  FinalizePartsPath := ChunkState.PartsPath;
+  FinalizeExpectedSize := ChunkState.ExpectedSize;
+  FinalizeExpectedHash := ChunkState.ExpectedHash;
 
-  SetReceivingFile(RelativePath);
-  TargetPath := ChunkState.TargetPath;
-  ExpectedSize := ChunkState.ExpectedSize;
-  ExpectedHash := ChunkState.ExpectedHash;
-  TempTargetPath := TargetPath + '.assembling_' + IntToHex(GetCurrentThreadId, 8);
+  SetFinalizeState(FinalizeKey, 'IN_PROGRESS');
+  SendAck(IO, False, 'CHUNK_FINALIZE scheduled. Retry later.');
 
-  try
-    AssembleStartMs := GetTickCount64;
-    DestStream := TFileStream.Create(TempTargetPath, fmCreate);
-    try
-      for ChunkIndex := 0 to ChunkState.ChunkCount - 1 do
-      begin
-        PartPath := TPath.Combine(ChunkState.PartsPath, Format('part_%8.8d.bin', [ChunkIndex]));
-        if not TFile.Exists(PartPath) then
-          raise Exception.CreateFmt('Missing chunk %d.', [ChunkIndex]);
-
-        PartStream := TFileStream.Create(PartPath, fmOpenRead or fmShareDenyWrite);
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      ChunkIndex: Integer;
+      PartPath: string;
+      TempTargetPath: string;
+      ExpectedSize: Int64;
+      ExpectedHash: string;
+      DestStream: TFileStream;
+      PartStream: TFileStream;
+      ActualHash: string;
+      ErrorText: string;
+      AssembleStartMs: UInt64;
+      AssembleDurationMs: Int64;
+      HashStartMs: UInt64;
+      HashDurationMs: Int64;
+    begin
+      TInterlocked.Increment(FReceiverFinalizeActive);
+      SetReceivingFile(RelativePath);
+      try
+        if TInterlocked.CompareExchange(FReceiverHeavyOpGate, 1, 0) <> 0 then
+          raise Exception.Create('Receiver heavy slot busy. Retry CHUNK_FINALIZE later.');
+        TInterlocked.Increment(FReceiverHeavyOpsActive);
         try
-          DestStream.CopyFrom(PartStream, 0);
+          try
+            if TInterlocked.CompareExchange(FReceiverDropActiveFlag, 0, 0) = 1 then
+              raise Exception.Create('Finalize interrupted by breakpoint/restart.');
+
+            ExpectedSize := FinalizeExpectedSize;
+            ExpectedHash := FinalizeExpectedHash;
+            TempTargetPath := TargetPath + '.assembling_' + IntToHex(GetCurrentThreadId, 8);
+
+            AssembleStartMs := GetTickCount64;
+            DestStream := TFileStream.Create(TempTargetPath, fmCreate);
+            try
+              for ChunkIndex := 0 to FinalizeChunkCount - 1 do
+              begin
+                if TInterlocked.CompareExchange(FReceiverDropActiveFlag, 0, 0) = 1 then
+                  raise Exception.Create('Finalize interrupted by breakpoint/restart.');
+
+                PartPath := TPath.Combine(FinalizePartsPath, Format('part_%8.8d.bin', [ChunkIndex]));
+                if not TFile.Exists(PartPath) then
+                  raise Exception.CreateFmt('Missing chunk %d.', [ChunkIndex]);
+
+                PartStream := TFileStream.Create(PartPath, fmOpenRead or fmShareDenyWrite);
+                try
+                  DestStream.CopyFrom(PartStream, 0);
+                finally
+                  PartStream.Free;
+                end;
+              end;
+            finally
+              DestStream.Free;
+            end;
+            AssembleDurationMs := Int64(GetTickCount64 - AssembleStartMs);
+            UpdateReceiverPerformanceSample(True, ExpectedSize, AssembleDurationMs);
+
+            if TFile.GetSize(TempTargetPath) <> ExpectedSize then
+              raise Exception.Create('Final file size mismatch after chunk assembly.');
+
+            if not IsHashVerifyDisabled then
+            begin
+              if TInterlocked.CompareExchange(FReceiverDropActiveFlag, 0, 0) = 1 then
+                raise Exception.Create('Finalize interrupted by breakpoint/restart.');
+              HashStartMs := GetTickCount64;
+              ActualHash := LowerCase(THashSHA2.GetHashStringFromFile(TempTargetPath));
+              HashDurationMs := Int64(GetTickCount64 - HashStartMs);
+              UpdateReceiverPerformanceSample(True, ExpectedSize, HashDurationMs);
+              if not SameText(ActualHash, ExpectedHash) then
+                raise Exception.Create('Final file hash mismatch after chunk assembly.');
+            end;
+
+            if TInterlocked.CompareExchange(FReceiverDropActiveFlag, 0, 0) = 1 then
+              raise Exception.Create('Finalize interrupted by breakpoint/restart.');
+            if TFile.Exists(TargetPath) then
+              TFile.Delete(TargetPath);
+            TFile.Move(TempTargetPath, TargetPath);
+
+            Session.RemoveChunkFile(RelativePath);
+            Session.AddCompletedFile(RelativePath, ExpectedSize);
+            QueueReceiverProgressUpdate;
+
+            ClearFinalizeState(FinalizeKey);
+            DebugLog(Format('CHUNK_FINALIZE background completed. rel=%s size=%d',
+              [RelativePath, ExpectedSize]));
+          except
+            on E: Exception do
+            begin
+              if (TempTargetPath <> '') and TFile.Exists(TempTargetPath) then
+              begin
+                try
+                  TFile.Delete(TempTargetPath);
+                except
+                  // ignore cleanup error
+                end;
+              end;
+              ErrorText := Format('Finalize chunk error %s: %s', [RelativePath, E.Message]);
+              LogError(ErrorText);
+              DebugLog('CHUNK_FINALIZE background exception: ' + ErrorText);
+              SetFinalizeState(FinalizeKey, 'FAILED:' + ErrorText);
+            end;
+          end;
         finally
-          PartStream.Free;
+          TInterlocked.Decrement(FReceiverHeavyOpsActive);
+          TInterlocked.Exchange(FReceiverHeavyOpGate, 0);
         end;
-        TFile.Delete(PartPath);
+      finally
+        SetReceivingFile('');
+        TInterlocked.Decrement(FReceiverFinalizeActive);
       end;
-    finally
-      DestStream.Free;
-    end;
-    AssembleDurationMs := Int64(GetTickCount64 - AssembleStartMs);
-    UpdateReceiverPerformanceSample(True, ExpectedSize, AssembleDurationMs);
-
-    if TFile.GetSize(TempTargetPath) <> ExpectedSize then
-      raise Exception.Create('Final file size mismatch after chunk assembly.');
-
-    if not IsHashVerifyDisabled then
-    begin
-      HashStartMs := GetTickCount64;
-      ActualHash := LowerCase(THashSHA2.GetHashStringFromFile(TempTargetPath));
-      HashDurationMs := Int64(GetTickCount64 - HashStartMs);
-      UpdateReceiverPerformanceSample(True, ExpectedSize, HashDurationMs);
-      if not SameText(ActualHash, ExpectedHash) then
-        raise Exception.Create('Final file hash mismatch after chunk assembly.');
-    end;
-
-    if TFile.Exists(TargetPath) then
-      TFile.Delete(TargetPath);
-    TFile.Move(TempTargetPath, TargetPath);
-
-    Session.RemoveChunkFile(RelativePath);
-    Session.AddCompletedFile(RelativePath, ExpectedSize);
-    QueueReceiverProgressUpdate;
-
-    SendAck(IO, True, 'CHUNK_FINALIZE accepted');
-    DebugLog(Format('CHUNK_FINALIZE accepted. rel=%s size=%d',
-      [RelativePath, ExpectedSize]));
-  except
-    on E: Exception do
-    begin
-      if TFile.Exists(TempTargetPath) then
-        TFile.Delete(TempTargetPath);
-      ErrorText := Format('Finalize chunk error %s: %s', [RelativePath, E.Message]);
-      LogError(ErrorText);
-      DebugLog('CHUNK_FINALIZE exception: ' + ErrorText);
-      SendAck(IO, False, ErrorText);
-    end;
-  end;
-
-  SetReceivingFile('');
+    end).Start;
 end;
 
 procedure TForm1.HandleFileCommand(const Header: TJSONObject; const IO: TIdIOHandler);
@@ -2357,13 +2327,14 @@ var
   Session: TReceiveSession;
   TargetPath: string;
   TempPath: string;
-  FileStream: TFileStream;
   ActualHash: string;
   ErrorText: string;
-  ReadStartMs: UInt64;
   ReadDurationMs: Int64;
+  DiskDurationMs: Int64;
   HashStartMs: UInt64;
   HashDurationMs: Int64;
+  PipelineSignals: TReceiverPipelineSignals;
+  PipelineSignalId: Integer;
 begin
   SessionId := JsonGetString(Header, 'session', '');
   RelativePath := ProtocolToPath(JsonGetString(Header, 'rel', ''));
@@ -2392,59 +2363,66 @@ begin
 
   TempPath := TargetPath + '.part_' + IntToHex(GetCurrentThreadId, 8);
   SetReceivingFile(RelativePath);
+  PipelineSignals := TReceiverPipelineSignals.Create;
+  PipelineSignalId := 0;
+  if Assigned(FReceiverPipelineRegistry) then
+    PipelineSignalId := FReceiverPipelineRegistry.RegisterSignals(PipelineSignals);
   try
-    IO.ReadTimeout := GetReceiverFileReadTimeoutMs(FileSize);
-    ReadStartMs := GetTickCount64;
-    FileStream := TFileStream.Create(TempPath, fmCreate);
     try
-      IO.ReadStream(FileStream, FileSize, False);
-    finally
-      FileStream.Free;
-    end;
-    ReadDurationMs := Int64(GetTickCount64 - ReadStartMs);
-    UpdateReceiverPerformanceSample(False, FileSize, ReadDurationMs);
+      if not TReceiverFilePipeline.ReceiveToFile(IO, FileSize, TempPath,
+        GetReceiverFileReadTimeoutMs(FileSize), @FReceiverDropActiveFlag, PipelineSignals,
+        ReadDurationMs, DiskDurationMs, ErrorText) then
+        raise Exception.Create(ErrorText);
 
-    if not IsHashVerifyDisabled then
-    begin
-      HashStartMs := GetTickCount64;
-      ActualHash := LowerCase(THashSHA2.GetHashStringFromFile(TempPath));
-      HashDurationMs := Int64(GetTickCount64 - HashStartMs);
-      UpdateReceiverPerformanceSample(True, FileSize, HashDurationMs);
-      if not SameText(ExpectedHash, ActualHash) then
+      UpdateReceiverPerformanceSample(False, FileSize, ReadDurationMs);
+      UpdateReceiverPerformanceSample(True, FileSize, DiskDurationMs);
+
+      if not IsHashVerifyDisabled then
+      begin
+        HashStartMs := GetTickCount64;
+        ActualHash := LowerCase(THashSHA2.GetHashStringFromFile(TempPath));
+        HashDurationMs := Int64(GetTickCount64 - HashStartMs);
+        UpdateReceiverPerformanceSample(True, FileSize, HashDurationMs);
+        if not SameText(ExpectedHash, ActualHash) then
+        begin
+          if TFile.Exists(TempPath) then
+            TFile.Delete(TempPath);
+          ErrorText := Format('Hash mismatch for %s', [RelativePath]);
+          LogError(ErrorText);
+          DebugLog('FILE rejected: ' + ErrorText);
+          SendAck(IO, False, ErrorText);
+          Exit;
+        end;
+      end;
+
+      if TFile.Exists(TargetPath) then
+        TFile.Delete(TargetPath);
+      TFile.Move(TempPath, TargetPath);
+
+      Session.AddCompletedFile(RelativePath, FileSize);
+
+      QueueReceiverProgressUpdate;
+
+      SendAck(IO, True, 'FILE accepted');
+      DebugLog('FILE accepted: ' + RelativePath);
+    except
+      on E: Exception do
       begin
         if TFile.Exists(TempPath) then
           TFile.Delete(TempPath);
-        ErrorText := Format('Hash mismatch for %s', [RelativePath]);
+        ErrorText := Format('Receive file error %s: %s', [RelativePath, E.Message]);
         LogError(ErrorText);
-        DebugLog('FILE rejected: ' + ErrorText);
+        DebugLog('FILE exception: ' + ErrorText);
         SendAck(IO, False, ErrorText);
-        Exit;
       end;
     end;
-
-    if TFile.Exists(TargetPath) then
-      TFile.Delete(TargetPath);
-    TFile.Move(TempPath, TargetPath);
-
-    Session.AddCompletedFile(RelativePath, FileSize);
-
-    QueueReceiverProgressUpdate;
-
-    SendAck(IO, True, 'FILE accepted');
-    DebugLog('FILE accepted: ' + RelativePath);
-  except
-    on E: Exception do
-    begin
-      if TFile.Exists(TempPath) then
-        TFile.Delete(TempPath);
-      ErrorText := Format('Receive file error %s: %s', [RelativePath, E.Message]);
-      LogError(ErrorText);
-      DebugLog('FILE exception: ' + ErrorText);
-      SendAck(IO, False, ErrorText);
-    end;
+  finally
+    if Assigned(FReceiverPipelineRegistry) and (PipelineSignalId > 0) then
+      FReceiverPipelineRegistry.UnregisterSignals(PipelineSignalId)
+    else
+      PipelineSignals.Free;
+    SetReceivingFile('');
   end;
-
-  SetReceivingFile('');
 end;
 
 procedure TForm1.HandleCompleteCommand(const Header: TJSONObject; const IO: TIdIOHandler);
@@ -2456,6 +2434,10 @@ begin
     raise Exception.Create('Session id is missing in COMPLETE command.');
   DebugLog('COMPLETE received. session=' + SessionId);
 
+  if SameText(FActiveReceiveSessionId, SessionId) then
+    FActiveReceiveSessionId := '';
+  ClearFinalizeStateForSession(SessionId);
+  RemoveSession(SessionId);
   TThread.Queue(nil, ReceiverSessionCompletedUI);
 
   SendAck(IO, True, 'COMPLETE accepted');
@@ -2565,19 +2547,19 @@ function TForm1.GetBreakpointIntervalUnits(const ParallelMode: TParallelRunMode)
 begin
   case ParallelMode of
     prNone:
-      Result := 10;
+      Result := 40;
     prMinimal:
-      Result := 50;
+      Result := 200;
     prSoft:
-      Result := 100;
+      Result := 400;
     prMedium:
-      Result := 250;
-    prMoreParallel:
-      Result := 500;
-    prHyperParallel:
       Result := 1000;
+    prMoreParallel:
+      Result := 2000;
+    prHyperParallel:
+      Result := 4000;
   else
-    Result := 250;
+    Result := 1000;
   end;
   if Result < 1 then
     Result := 1;
@@ -2657,6 +2639,8 @@ var
   RemainingError: string;
   NeedBreakpoint: Boolean;
   BreakpointError: string;
+  BreakpointResendActive: Boolean;
+  PersistFailedTransfers: Boolean;
   SuccessUnits: Int64;
   LastBreakpointSuccessUnits: Int64;
   BreakpointInterval: Integer;
@@ -2686,6 +2670,7 @@ begin
   try
     FSenderParallelMode := ParallelMode;
     BuildTransferPlan(SourceDir, Directories, Files, TotalBytes);
+    StartSenderControlMonitor(Host, Port);
     RootName := ExtractFileName(ExcludeTrailingPathDelimiter(SourceDir));
     if RootName = '' then
       RootName := 'transfer_root';
@@ -2821,7 +2806,6 @@ begin
             else
               RemainingErrorMap.Add(RemainingIndex, RemainingError);
           end;
-          SaveFailedTransfersFile(SessionId, PendingIndexes.ToArray, Files, RemainingErrorMap);
           DebugLog(Format('Retry wave %d finished. still pending=%d',
             [WaveNo, PendingIndexes.Count]));
 
@@ -2830,25 +2814,52 @@ begin
           if (not NeedBreakpoint) and
             ((SuccessUnits - LastBreakpointSuccessUnits) >= BreakpointInterval) then
             NeedBreakpoint := True;
+          PersistFailedTransfers := True;
 
           if NeedBreakpoint then
           begin
-            if PerformReceiverBreakpoint(Host, Port, SessionId, BreakpointError) then
+            BreakpointResendActive := False;
+            if PerformReceiverBreakpoint(Host, Port, SessionId, BreakpointResendActive,
+              BreakpointError) then
             begin
               LastBreakpointSuccessUnits := SuccessUnits;
               DebugLog('Receiver breakpoint completed successfully.');
+              if BreakpointResendActive then
+              begin
+                for FileIndex in WaveIndexes do
+                begin
+                  if not PendingIndexes.Contains(FileIndex) then
+                    PendingIndexes.Add(FileIndex);
+                  if RemainingErrorMap.ContainsKey(FileIndex) then
+                    RemainingErrorMap.Remove(FileIndex);
+                end;
+                PersistFailedTransfers := False;
+                DebugLog(Format('Breakpoint requested resend of active wave. requeued=%d',
+                  [WaveIndexes.Count]));
+              end;
             end
             else
               LogError('Receiver breakpoint failed: ' + BreakpointError);
           end;
 
-          Sleep(RetryDelayMs);
-          if RetryDelayMs < 5000 then
-            Inc(RetryDelayMs, 250);
+          if PersistFailedTransfers then
+            SaveFailedTransfersFile(SessionId, PendingIndexes.ToArray, Files, RemainingErrorMap)
+          else
+            DebugLog('Skipping failed_transfers persistence for breakpoint resend wave.');
+
+          if WaveFailedIndexes.Count > 0 then
+          begin
+            Sleep(RetryDelayMs);
+            if RetryDelayMs < 5000 then
+              Inc(RetryDelayMs, 250);
+          end
+          else
+            RetryDelayMs := 500;
         end
         else
         begin
           ClearFailedTransfersFile;
+          RetryDelayMs := 500;
           DebugLog(Format('Retry wave %d finished successfully.', [WaveNo]));
         end;
       finally
@@ -2895,6 +2906,7 @@ begin
     end;
   end;
 
+  StopSenderControlMonitor;
   SetSendingFile('');
 
   FStatusLock.Acquire;
@@ -3147,8 +3159,8 @@ begin
   try
     Client.Host := Host;
     Client.Port := Port;
-    Client.ConnectTimeout := SENDER_CONNECT_TIMEOUT_MS;
-    Client.ReadTimeout := 2000;
+    Client.ConnectTimeout := SENDER_CONTROL_CONNECT_TIMEOUT_MS;
+    Client.ReadTimeout := SENDER_CONTROL_READ_TIMEOUT_MS;
     Client.Connect;
     try
       IO := Client.IOHandler;
@@ -3164,6 +3176,7 @@ begin
       end;
 
       AckLine := IO.ReadLn;
+      ApplyReceiverParallelHintFromAck(AckLine);
       if not ParseAckLine(AckLine, AckOk, AckMessage) then
       begin
         ErrorText := 'Invalid ACK for PROBE.';
@@ -3175,18 +3188,24 @@ begin
         Exit;
       end;
       Result := True;
+      UpdateSenderControlFromProbe(True, '');
     finally
       Client.Disconnect;
     end;
   except
     on E: Exception do
+    begin
       ErrorText := E.Message;
+      UpdateSenderControlFromProbe(False, ErrorText);
+    end;
   end;
+  if not Result then
+    UpdateSenderControlFromProbe(False, ErrorText);
   Client.Free;
 end;
 
 function TForm1.SendBreakpoint(const Host: string; const Port: Integer; const SessionId: string;
-  out ErrorText: string): Boolean;
+  out ShouldResendActive: Boolean; out ErrorText: string): Boolean;
 var
   Client: TIdTCPClient;
   IO: TIdIOHandler;
@@ -3194,15 +3213,17 @@ var
   AckLine: string;
   AckOk: Boolean;
   AckMessage: string;
+  AckAction: string;
 begin
   Result := False;
+  ShouldResendActive := False;
   ErrorText := '';
   Client := TIdTCPClient.Create(nil);
   try
     Client.Host := Host;
     Client.Port := Port;
-    Client.ConnectTimeout := SENDER_CONNECT_TIMEOUT_MS;
-    Client.ReadTimeout := 5000;
+    Client.ConnectTimeout := SENDER_CONTROL_CONNECT_TIMEOUT_MS;
+    Client.ReadTimeout := SENDER_CONTROL_READ_TIMEOUT_MS + 1500;
     Client.Connect;
     try
       IO := Client.IOHandler;
@@ -3220,7 +3241,7 @@ begin
 
       AckLine := IO.ReadLn;
       ApplyReceiverParallelHintFromAck(AckLine);
-      if not ParseAckLine(AckLine, AckOk, AckMessage) then
+      if not ParseAckLineEx(AckLine, AckOk, AckMessage, AckAction) then
       begin
         ErrorText := 'Invalid ACK for BREAKPOINT.';
         Exit;
@@ -3230,6 +3251,9 @@ begin
         ErrorText := AckMessage;
         Exit;
       end;
+      ShouldResendActive := SameText(Trim(AckAction), 'RESTART_RESEND');
+      if ShouldResendActive then
+        DebugLog('BREAKPOINT acknowledged: sender should resend in-flight transfers.');
       Result := True;
     finally
       Client.Disconnect;
@@ -3242,15 +3266,16 @@ begin
 end;
 
 function TForm1.PerformReceiverBreakpoint(const Host: string; const Port: Integer;
-  const SessionId: string; out ErrorText: string): Boolean;
+  const SessionId: string; out ShouldResendActive: Boolean; out ErrorText: string): Boolean;
 var
   StartTick: UInt64;
   ProbeError: string;
 begin
   Result := False;
+  ShouldResendActive := False;
   ErrorText := '';
 
-  if not SendBreakpoint(Host, Port, SessionId, ErrorText) then
+  if not SendBreakpoint(Host, Port, SessionId, ShouldResendActive, ErrorText) then
     Exit(False);
 
   StartTick := GetTickCount64;
@@ -3276,6 +3301,109 @@ begin
   until False;
 end;
 
+procedure TForm1.StartSenderControlMonitor(const Host: string; const Port: Integer);
+var
+  HostValue: string;
+  PortValue: Integer;
+begin
+  StopSenderControlMonitor;
+  TInterlocked.Exchange(FSenderControlStopFlag, 0);
+  if Assigned(FSenderHeartbeat) then
+    FSenderHeartbeat.Reset;
+
+  HostValue := Host;
+  PortValue := Port;
+  FSenderControlThread := TThread.CreateAnonymousThread(
+    procedure
+    var
+      ProbeError: string;
+    begin
+      while TInterlocked.CompareExchange(FSenderControlStopFlag, 0, 0) = 0 do
+      begin
+        if TInterlocked.CompareExchange(FSenderCancelFlag, 0, 0) = 1 then
+          Break;
+        if not FSenderWorking then
+          Break;
+
+        if SendProbe(HostValue, PortValue, ProbeError) then
+          UpdateSenderControlFromProbe(True, '')
+        else
+          UpdateSenderControlFromProbe(False, ProbeError);
+
+        Sleep(SENDER_CONTROL_POLL_INTERVAL_MS);
+      end;
+    end);
+  FSenderControlThread.FreeOnTerminate := False;
+  FSenderControlThread.Start;
+end;
+
+procedure TForm1.StopSenderControlMonitor;
+begin
+  TInterlocked.Exchange(FSenderControlStopFlag, 1);
+  if Assigned(FSenderControlThread) then
+  begin
+    FSenderControlThread.WaitFor;
+    FreeAndNil(FSenderControlThread);
+  end;
+end;
+
+procedure TForm1.UpdateSenderControlFromProbe(const Ok: Boolean; const ErrorText: string);
+begin
+  if not Assigned(FSenderHeartbeat) then
+    Exit;
+  if Ok then
+    FSenderHeartbeat.MarkProbeOk
+  else
+    FSenderHeartbeat.MarkProbeFail(ErrorText);
+end;
+
+function TForm1.WaitForReceiverControlHealthy(const Host: string; const Port: Integer;
+  const MaxWaitMs: Integer; out ErrorText: string): Boolean;
+var
+  StartTick: UInt64;
+  ProbeError: string;
+  MaxWait: Integer;
+begin
+  Result := False;
+  ErrorText := '';
+
+  if Assigned(FSenderHeartbeat) and
+    FSenderHeartbeat.IsHealthy(SENDER_CONTROL_HEARTBEAT_MAX_SILENCE_MS) then
+    Exit(True);
+
+  MaxWait := MaxWaitMs;
+  if MaxWait < 500 then
+    MaxWait := 500;
+  StartTick := GetTickCount64;
+  repeat
+    if TInterlocked.CompareExchange(FSenderCancelFlag, 0, 0) = 1 then
+    begin
+      ErrorText := 'Transfer cancelled by user.';
+      Exit(False);
+    end;
+
+    if SendProbe(Host, Port, ProbeError) then
+    begin
+      UpdateSenderControlFromProbe(True, '');
+      Exit(True);
+    end;
+
+    UpdateSenderControlFromProbe(False, ProbeError);
+    if (GetTickCount64 - StartTick) >= UInt64(MaxWait) then
+    begin
+      if ProbeError <> '' then
+        ErrorText := 'Control heartbeat timeout: ' + ProbeError
+      else if Assigned(FSenderHeartbeat) and (FSenderHeartbeat.LastError <> '') then
+        ErrorText := 'Control heartbeat timeout: ' + FSenderHeartbeat.LastError
+      else
+        ErrorText := 'Control heartbeat timeout.';
+      LogError(ErrorText);
+      Exit(False);
+    end;
+    Sleep(150);
+  until False;
+end;
+
 function TForm1.NeedBreakpointFromWaveErrors(const FailedIndexes: TList<Integer>;
   const FailedErrorMap: TDictionary<Integer, string>): Boolean;
 var
@@ -3296,7 +3424,11 @@ begin
     ErrLower := LowerCase(ErrText);
     if (Pos('connect timed out', ErrLower) > 0) or
       (Pos('filesync ack timeout', ErrLower) > 0) or
+      (Pos('read timed out', ErrLower) > 0) or
+      (Pos('timed out while waiting for connection', ErrLower) > 0) or
       (Pos('empty ack', ErrLower) > 0) or
+      (Pos('restart in progress', ErrLower) > 0) or
+      (Pos('control heartbeat timeout', ErrLower) > 0) or
       (Pos('invalid ack for filesync', ErrLower) > 0) then
     begin
       Inc(TimeoutCount);
@@ -3317,6 +3449,7 @@ var
   LastError: string;
   FileHash: string;
   ShouldSkip: Boolean;
+  ControlError: string;
 begin
   Result := False;
   ErrorText := '';
@@ -3342,6 +3475,11 @@ begin
       ErrorText := 'Transfer cancelled by user.';
       Exit(False);
     end;
+    if not WaitForReceiverControlHealthy(Host, Port, SENDER_CONTROL_WAIT_TIMEOUT_MS, LastError) then
+    begin
+      Sleep(GetRetryDelayMs(Attempt, LastError));
+      Continue;
+    end;
 
     if Attempt > 1 then
     begin
@@ -3354,16 +3492,15 @@ begin
 
     if not QueryFileSync(Host, Port, SessionId, Item, FileHash, ShouldSkip, LastError) then
     begin
-      // Fallback: if FILESYNC pre-check is timing out/malformed, try to send file directly.
+      // FILESYNC timeout/malformed ACK is treated as control-path degradation.
       if IsFileSyncFallbackError(LastError) then
       begin
-        if IsChunkModeForFile(Item) then
+        if not WaitForReceiverControlHealthy(Host, Port, SENDER_CONTROL_WAIT_TIMEOUT_MS,
+          ControlError) then
         begin
-          if SendChunkedFileOnce(Host, Port, SessionId, Item, FileHash, LastError) then
-            Exit(True);
-        end
-        else if SendSingleFileOnce(Host, Port, SessionId, Item, FileHash, LastError) then
-          Exit(True);
+          if ControlError <> '' then
+            LastError := LastError + ' | ' + ControlError;
+        end;
       end;
 
       Sleep(GetRetryDelayMs(Attempt, LastError));
@@ -3372,6 +3509,17 @@ begin
 
     if ShouldSkip then
       Exit(True);
+
+    if not WaitForReceiverControlHealthy(Host, Port, SENDER_CONTROL_WAIT_TIMEOUT_MS,
+      ControlError) then
+    begin
+      if ControlError <> '' then
+        LastError := ControlError
+      else
+        LastError := 'Receiver control is not responding.';
+      Sleep(GetRetryDelayMs(Attempt, LastError));
+      Continue;
+    end;
 
     if IsChunkModeForFile(Item) then
     begin
@@ -3409,6 +3557,8 @@ var
   ActiveChunkWorkers: Integer;
   LocalFailFlag: Integer;
   ChunkError: string;
+  ResumeFromChunk: Integer;
+  RemainingChunks: Integer;
 begin
   ErrorText := '';
   ChunkQueue := nil;
@@ -3442,13 +3592,27 @@ begin
     end;
 
     if not SendChunkBegin(Host, Port, SessionId, Item, FileHash, ChunkCount,
-      CHUNK_SIZE_BYTES, ErrorText) then
+      CHUNK_SIZE_BYTES, ResumeFromChunk, ErrorText) then
       Exit(False);
 
-    ChunkWorkerCount := DetermineChunkThreadCount(ChunkCount, GetEffectiveParallelMode);
+    if ResumeFromChunk < 0 then
+      ResumeFromChunk := 0
+    else if ResumeFromChunk > ChunkCount then
+      ResumeFromChunk := ChunkCount;
+    RemainingChunks := ChunkCount - ResumeFromChunk;
+
+    if RemainingChunks <= 0 then
+    begin
+      if not SendChunkFinalize(Host, Port, SessionId, Item, ErrorText) then
+        Exit(False);
+      Result := True;
+      Exit;
+    end;
+
+    ChunkWorkerCount := DetermineChunkThreadCount(RemainingChunks, GetEffectiveParallelMode);
     if ChunkWorkerCount <= 1 then
     begin
-      for ChunkIdx := 0 to ChunkCount - 1 do
+      for ChunkIdx := ResumeFromChunk to ChunkCount - 1 do
       begin
         if TInterlocked.CompareExchange(FSenderCancelFlag, 0, 0) = 1 then
         begin
@@ -3470,9 +3634,9 @@ begin
       Exit;
     end;
 
-    ChunkQueue := TThreadedQueue<Integer>.Create(ChunkCount + ChunkWorkerCount + 16, 1000, 250);
+    ChunkQueue := TThreadedQueue<Integer>.Create(RemainingChunks + ChunkWorkerCount + 16, 1000, 250);
 
-    for ChunkIdx := 0 to ChunkCount - 1 do
+    for ChunkIdx := ResumeFromChunk to ChunkCount - 1 do
       ChunkQueue.PushItem(ChunkIdx);
     for ChunkIdx := 1 to ChunkWorkerCount do
       ChunkQueue.PushItem(-1);
@@ -3504,7 +3668,7 @@ begin
               if TInterlocked.CompareExchange(LocalFailFlag, 0, 0) = 1 then
                 Break;
 
-              AllowedChunkWorkers := DetermineChunkThreadCount(ChunkCount, GetEffectiveParallelMode);
+              AllowedChunkWorkers := DetermineChunkThreadCount(RemainingChunks, GetEffectiveParallelMode);
               if AllowedChunkWorkers < 1 then
                 AllowedChunkWorkers := 1;
 
@@ -3607,7 +3771,8 @@ end;
 
 function TForm1.SendChunkBegin(const Host: string; const Port: Integer;
   const SessionId: string; const Item: TFileTransferItem; const FileHash: string;
-  const ChunkCount: Integer; const ChunkSize: Int64; out ErrorText: string): Boolean;
+  const ChunkCount: Integer; const ChunkSize: Int64; out ResumeFromChunk: Integer;
+  out ErrorText: string): Boolean;
 var
   Client: TIdTCPClient;
   IO: TIdIOHandler;
@@ -3615,8 +3780,11 @@ var
   AckLine: string;
   AckOk: Boolean;
   AckMessage: string;
+  AckAction: string;
+  ResumeText: string;
 begin
   Result := False;
+  ResumeFromChunk := 0;
   ErrorText := '';
 
   Client := TIdTCPClient.Create(nil);
@@ -3647,7 +3815,7 @@ begin
 
       AckLine := IO.ReadLn;
       ApplyReceiverParallelHintFromAck(AckLine);
-      if not ParseAckLine(AckLine, AckOk, AckMessage) then
+      if not ParseAckLineEx(AckLine, AckOk, AckMessage, AckAction) then
       begin
         ErrorText := 'Invalid ACK for CHUNK_BEGIN.';
         Exit;
@@ -3657,6 +3825,16 @@ begin
         ErrorText := AckMessage;
         Exit;
       end;
+
+      if Pos('RESUME:', UpperCase(Trim(AckAction))) = 1 then
+      begin
+        ResumeText := Trim(Copy(Trim(AckAction), Length('RESUME:') + 1, MaxInt));
+        ResumeFromChunk := StrToIntDef(ResumeText, 0);
+      end;
+      if ResumeFromChunk < 0 then
+        ResumeFromChunk := 0
+      else if ResumeFromChunk > ChunkCount then
+        ResumeFromChunk := ChunkCount;
       Result := True;
     finally
       Client.Disconnect;
@@ -3676,6 +3854,7 @@ function TForm1.SendChunkPartWithRetry(const Host: string; const Port: Integer;
 var
   Attempt: Integer;
   LastError: string;
+  ControlError: string;
 begin
   Result := False;
   ErrorText := '';
@@ -3692,6 +3871,15 @@ begin
     begin
       ErrorText := 'Transfer cancelled by user.';
       Exit(False);
+    end;
+    if not WaitForReceiverControlHealthy(Host, Port, SENDER_CONTROL_WAIT_TIMEOUT_MS, ControlError) then
+    begin
+      if (ControlError <> '') and (LastError <> '') then
+        LastError := LastError + ' | ' + ControlError
+      else if ControlError <> '' then
+        LastError := ControlError;
+      Sleep(GetRetryDelayMs(Attempt, LastError));
+      Continue;
     end;
 
     if Attempt > 1 then
@@ -3815,7 +4003,7 @@ begin
   Client.Free;
 end;
 
-function TForm1.SendChunkFinalize(const Host: string; const Port: Integer;
+function TForm1.SendChunkFinalizeOnce(const Host: string; const Port: Integer;
   const SessionId: string; const Item: TFileTransferItem; out ErrorText: string): Boolean;
 var
   Client: TIdTCPClient;
@@ -3876,6 +4064,80 @@ begin
   Client.Free;
 end;
 
+function TForm1.IsTransientChunkFinalizeError(const ErrorText: string): Boolean;
+var
+  L: string;
+begin
+  L := LowerCase(Trim(ErrorText));
+  Result := (Pos('deferred', L) > 0) or
+    (Pos('retry later', L) > 0) or
+    (Pos('scheduled', L) > 0) or
+    (Pos('in progress', L) > 0) or
+    (Pos('busy', L) > 0) or
+    (Pos('connect timed out', L) > 0) or
+    (Pos('timed out while waiting for connection', L) > 0) or
+    (Pos('read timed out', L) > 0) or
+    (Pos('control heartbeat timeout', L) > 0) or
+    (Pos('empty ack', L) > 0);
+end;
+
+function TForm1.SendChunkFinalize(const Host: string; const Port: Integer;
+  const SessionId: string; const Item: TFileTransferItem; out ErrorText: string): Boolean;
+const
+  MAX_FINALIZE_RETRIES = 60;
+var
+  Attempt: Integer;
+  LastError: string;
+  ControlError: string;
+begin
+  Result := False;
+  ErrorText := '';
+  LastError := '';
+  for Attempt := 1 to MAX_FINALIZE_RETRIES do
+  begin
+    if TInterlocked.CompareExchange(FSenderCancelFlag, 0, 0) = 1 then
+    begin
+      ErrorText := 'Transfer cancelled by user.';
+      Exit(False);
+    end;
+    if not WaitForSenderPauseIfNeeded then
+    begin
+      ErrorText := 'Transfer cancelled by user.';
+      Exit(False);
+    end;
+    if not WaitForReceiverControlHealthy(Host, Port, SENDER_CONTROL_WAIT_TIMEOUT_MS, ControlError) then
+    begin
+      if ControlError <> '' then
+        LastError := ControlError
+      else
+        LastError := 'Receiver control is not responding.';
+      Sleep(GetRetryDelayMs(Attempt, LastError));
+      Continue;
+    end;
+
+    if (Attempt > 1) and ((Attempt <= 10) or ((Attempt mod 10) = 0)) then
+    begin
+      if LastError <> '' then
+        LogError(Format('Retry %d/%d for %s finalize (%s)',
+          [Attempt, MAX_FINALIZE_RETRIES, Item.RelativePath, LastError]))
+      else
+        LogError(Format('Retry %d/%d for %s finalize',
+          [Attempt, MAX_FINALIZE_RETRIES, Item.RelativePath]));
+    end;
+
+    if SendChunkFinalizeOnce(Host, Port, SessionId, Item, LastError) then
+      Exit(True);
+
+    if not IsTransientChunkFinalizeError(LastError) then
+      Break;
+    Sleep(GetRetryDelayMs(Attempt, LastError));
+  end;
+
+  if LastError = '' then
+    LastError := 'Unknown CHUNK_FINALIZE error.';
+  ErrorText := LastError;
+end;
+
 function TForm1.QueryFileSync(const Host: string; const Port: Integer; const SessionId: string;
   const Item: TFileTransferItem; const FileHash: string; out ShouldSkip: Boolean;
   out ErrorText: string): Boolean;
@@ -3897,7 +4159,7 @@ begin
   try
     Client.Host := Host;
     Client.Port := Port;
-    Client.ConnectTimeout := SENDER_CONNECT_TIMEOUT_MS;
+    Client.ConnectTimeout := SENDER_FILESYNC_CONNECT_TIMEOUT_MS;
     Client.ReadTimeout := GetFileSyncAckTimeoutMs(Item.Size);
     Client.Connect;
     try
@@ -4204,32 +4466,32 @@ procedure TForm1.QueueStatusRefresh;
 begin
   if TInterlocked.CompareExchange(FStatusRefreshQueued, 1, 0) <> 0 then
     Exit;
-
-  TThread.Queue(nil,
-    procedure
-    begin
-      try
-        RefreshCombinedStatus;
-      finally
-        TInterlocked.Exchange(FStatusRefreshQueued, 0);
-      end;
-    end);
+  TThread.Queue(nil, DoQueuedStatusRefresh);
 end;
 
 procedure TForm1.QueueReceiverProgressUpdate;
 begin
   if TInterlocked.CompareExchange(FReceiverProgressQueued, 1, 0) <> 0 then
     Exit;
+  TThread.Queue(nil, DoQueuedReceiverProgressUpdate);
+end;
 
-  TThread.Queue(nil,
-    procedure
-    begin
-      try
-        UpdateReceiverProgressUI;
-      finally
-        TInterlocked.Exchange(FReceiverProgressQueued, 0);
-      end;
-    end);
+procedure TForm1.DoQueuedStatusRefresh;
+begin
+  try
+    RefreshCombinedStatus;
+  finally
+    TInterlocked.Exchange(FStatusRefreshQueued, 0);
+  end;
+end;
+
+procedure TForm1.DoQueuedReceiverProgressUpdate;
+begin
+  try
+    UpdateReceiverProgressUI;
+  finally
+    TInterlocked.Exchange(FReceiverProgressQueued, 0);
+  end;
 end;
 
 procedure TForm1.RefreshCombinedStatus;
@@ -4322,36 +4584,127 @@ begin
   end;
 end;
 
+function TForm1.MakeFinalizeKey(const SessionId, RelativePath: string): string;
+begin
+  Result := SessionId + '|' + RelativePath;
+end;
+
+procedure TForm1.SetFinalizeState(const Key, Value: string);
+begin
+  if Key = '' then
+    Exit;
+  FReceiverFinalizeLock.Acquire;
+  try
+    if FReceiverFinalizeState.ContainsKey(Key) then
+      FReceiverFinalizeState[Key] := Value
+    else
+      FReceiverFinalizeState.Add(Key, Value);
+  finally
+    FReceiverFinalizeLock.Release;
+  end;
+end;
+
+function TForm1.TryGetFinalizeState(const Key: string; out Value: string): Boolean;
+begin
+  Value := '';
+  if Key = '' then
+    Exit(False);
+  FReceiverFinalizeLock.Acquire;
+  try
+    Result := FReceiverFinalizeState.TryGetValue(Key, Value);
+  finally
+    FReceiverFinalizeLock.Release;
+  end;
+end;
+
+procedure TForm1.ClearFinalizeState(const Key: string);
+begin
+  if Key = '' then
+    Exit;
+  FReceiverFinalizeLock.Acquire;
+  try
+    FReceiverFinalizeState.Remove(Key);
+  finally
+    FReceiverFinalizeLock.Release;
+  end;
+end;
+
+procedure TForm1.ClearFinalizeStateForSession(const SessionId: string);
+var
+  Prefix: string;
+  KeysToDelete: TList<string>;
+  Key: string;
+begin
+  if SessionId = '' then
+    Exit;
+  Prefix := SessionId + '|';
+  KeysToDelete := TList<string>.Create;
+  try
+    FReceiverFinalizeLock.Acquire;
+    try
+      for Key in FReceiverFinalizeState.Keys do
+      begin
+        if Key.StartsWith(Prefix) then
+          KeysToDelete.Add(Key);
+      end;
+      for Key in KeysToDelete do
+        FReceiverFinalizeState.Remove(Key);
+    finally
+      FReceiverFinalizeLock.Release;
+    end;
+  finally
+    KeysToDelete.Free;
+  end;
+end;
+
+procedure TForm1.WaitForReceiverThreadsIdle(const TimeoutMs: Integer);
+var
+  StartTick: UInt64;
+begin
+  StartTick := GetTickCount64;
+  while True do
+  begin
+    if (TInterlocked.CompareExchange(FReceiverExecuteActive, 0, 0) <= 0) and
+      (TInterlocked.CompareExchange(FReceiverFinalizeActive, 0, 0) <= 0) then
+      Break;
+    if (TimeoutMs > 0) and ((GetTickCount64 - StartTick) >= UInt64(TimeoutMs)) then
+      Break;
+    Sleep(20);
+  end;
+end;
+
 procedure TForm1.QueueReceiverServerRestart;
 begin
   if TInterlocked.CompareExchange(FReceiverRestartPending, 1, 0) <> 0 then
     Exit;
+  TInterlocked.Exchange(FReceiverDropActiveFlag, 1);
 
   TThread.CreateAnonymousThread(
     procedure
     begin
       try
         Sleep(80);
-        TThread.Synchronize(nil,
-          procedure
-          begin
-            try
-              if FReceiverRunning then
-              begin
-                DebugLog('Receiver breakpoint restart started.');
-                StopServer;
-                StartServer;
-                DebugLog('Receiver breakpoint restart completed.');
-              end;
-            except
-              on E: Exception do
-                LogError('Receiver breakpoint restart error: ' + E.Message);
-            end;
-          end);
+        TThread.Synchronize(nil, ExecuteQueuedReceiverRestart);
       finally
         TInterlocked.Exchange(FReceiverRestartPending, 0);
       end;
     end).Start;
+end;
+
+procedure TForm1.ExecuteQueuedReceiverRestart;
+begin
+  try
+    if FReceiverRunning then
+    begin
+      DebugLog('Receiver breakpoint restart started.');
+      StopServer;
+      StartServer;
+      DebugLog('Receiver breakpoint restart completed.');
+    end;
+  except
+    on E: Exception do
+      LogError('Receiver breakpoint restart error: ' + E.Message);
+  end;
 end;
 
 function TForm1.GetPeerIP(const IO: TIdIOHandler): string;
@@ -4399,6 +4752,91 @@ begin
   Result := TInterlocked.CompareExchange(FReceiverDisableHashVerifyFlag, 0, 0) = 1;
 end;
 
+function TForm1.ShouldDeferFileSyncHashCheck(const FileSize: Int64; out ReasonText: string): Boolean;
+var
+  Snapshot: TPipelineStatusSnapshot;
+  ActiveExec: Integer;
+  HeavyOpsActive: Integer;
+  SlowDiskMode: Boolean;
+  LastDiskDurationMs: Int64;
+  DiskScore: Integer;
+  NetworkScore: Integer;
+begin
+  Result := False;
+  ReasonText := '';
+  if FileSize <= 0 then
+    Exit;
+
+  FillChar(Snapshot, SizeOf(Snapshot), 0);
+  if Assigned(FReceiverPipelineRegistry) then
+    FReceiverPipelineRegistry.Snapshot(Snapshot);
+  ActiveExec := TInterlocked.CompareExchange(FReceiverExecuteActive, 0, 0);
+  HeavyOpsActive := TInterlocked.CompareExchange(FReceiverHeavyOpsActive, 0, 0);
+
+  FReceiverThrottleLock.Acquire;
+  try
+    SlowDiskMode := FReceiverSlowDiskFlag = 1;
+    LastDiskDurationMs := FReceiverLastDiskDurationMs;
+    DiskScore := FReceiverDiskScore;
+    NetworkScore := FReceiverNetworkScore;
+  finally
+    FReceiverThrottleLock.Release;
+  end;
+
+  // Keep FILESYNC control-path responsive under heavy load. In those cases
+  // it is safer to request SEND than to block on full-file hashing.
+  if FileSize > (256 * 1024) then
+  begin
+    ReasonText := 'fast-control policy';
+    Exit(True);
+  end;
+
+  if (HeavyOpsActive > 0) and (FileSize >= 1 * 1024 * 1024) then
+  begin
+    ReasonText := 'receiver heavy op active';
+    Exit(True);
+  end;
+
+  if (ActiveExec >= 120) and (FileSize >= 1 * 1024 * 1024) then
+  begin
+    ReasonText := 'connection pressure';
+    Exit(True);
+  end;
+
+  if (Snapshot.ActiveCount >= 24) and (FileSize >= 2 * 1024 * 1024) then
+  begin
+    ReasonText := 'active receiver pipelines';
+    Exit(True);
+  end;
+
+  if SlowDiskMode then
+  begin
+    if (LastDiskDurationMs >= 900) and (FileSize >= 4 * 1024 * 1024) then
+    begin
+      ReasonText := 'slow disk mode';
+      Exit(True);
+    end;
+    if (DiskScore >= 5) and (FileSize >= 8 * 1024 * 1024) then
+    begin
+      ReasonText := 'disk throttling';
+      Exit(True);
+    end;
+  end
+  else
+  begin
+    if (DiskScore >= 7) and (FileSize >= 16 * 1024 * 1024) then
+    begin
+      ReasonText := 'disk overload';
+      Exit(True);
+    end;
+    if (NetworkScore >= 8) and (FileSize >= 32 * 1024 * 1024) then
+    begin
+      ReasonText := 'network overload';
+      Exit(True);
+    end;
+  end;
+end;
+
 function TForm1.TryParsePort(const Text: string; out Port: Integer): Boolean;
 begin
   Port := StrToIntDef(Trim(Text), 0);
@@ -4416,18 +4854,22 @@ function TForm1.GetReceiverFileReadTimeoutMs(const FileSize: Int64): Integer;
 var
   ExpectedSec: Int64;
   TimeoutSec: Int64;
+  ReserveSec: Int64;
   MaxSafeSec: Int64;
 begin
   // Timeout budget is based on 10 Mbit/s per stream.
-  // We use x2 reserve + 60 seconds for network jitter/retries at socket level.
+  // Control heartbeat is used in parallel, so data timeout can be tighter.
   if FileSize <= 0 then
-    Exit(60 * 1000);
+    Exit(15 * 1000);
 
   ExpectedSec := (FileSize * 8 + STREAM_SPEED_BITS_PER_SEC - 1) div STREAM_SPEED_BITS_PER_SEC;
-  TimeoutSec := ExpectedSec * 2 + 60;
+  ReserveSec := ExpectedSec div 4; // +25%
+  if ReserveSec < 30 then
+    ReserveSec := 30;
+  TimeoutSec := ExpectedSec + ReserveSec;
 
-  if TimeoutSec < 60 then
-    TimeoutSec := 60;
+  if TimeoutSec < 15 then
+    TimeoutSec := 15;
 
   MaxSafeSec := MaxInt div 1000;
   if TimeoutSec > MaxSafeSec then
@@ -4465,6 +4907,12 @@ var
 begin
   L := LowerCase(Trim(ErrorText));
   Result := (Pos('filesync ack timeout', L) > 0) or
+    (Pos('read timed out', L) > 0) or
+    (Pos('connect timed out', L) > 0) or
+    (Pos('timed out while waiting for connection', L) > 0) or
+    (Pos('restart in progress', L) > 0) or
+    (Pos('resend transfer command', L) > 0) or
+    (Pos('connection closed gracefully', L) > 0) or
     (Pos('empty ack for filesync', L) > 0) or
     (Pos('invalid ack for filesync', L) > 0);
 end;
@@ -4477,6 +4925,9 @@ begin
 
   if (Pos('connect timed out', ErrLower) > 0) or
     (Pos('timed out while waiting for connection', ErrLower) > 0) or
+    (Pos('restart in progress', ErrLower) > 0) or
+    (Pos('resend transfer command', ErrLower) > 0) or
+    (Pos('control heartbeat timeout', ErrLower) > 0) or
     (Pos('ack timeout', ErrLower) > 0) then
   begin
     Result := 1000 * Attempt;
@@ -4598,6 +5049,18 @@ begin
     Session.TotalBytes := TotalBytes;
     Session.ProgressMode := ProgressMode;
     FReceiveSessions.Add(SessionId, Session);
+  finally
+    FSessionsLock.Release;
+  end;
+end;
+
+procedure TForm1.RemoveSession(const SessionId: string);
+begin
+  if SessionId = '' then
+    Exit;
+  FSessionsLock.Acquire;
+  try
+    FReceiveSessions.Remove(SessionId);
   finally
     FSessionsLock.Release;
   end;

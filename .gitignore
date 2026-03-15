@@ -28,6 +28,9 @@
 # Runtime logs
 logs.txt
 
+# Local alternative build binary
+Win64/Release/FastFileTransfer no pipelines.exe
+
 # IDE history
 __history/
 
